@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import time
@@ -25,6 +26,7 @@ from compute_offense import (
     format_playtype_offense_answer,
     drive_efficiency,
     format_drive_efficiency_answer,
+    find_player_in_text,
     signature_play_type,
     format_signature_play_type_answer,
     _PLAYTYPE_DEFAULT_MIN_POSS as _PLAYTYPE_OFFENSE_DEFAULT_MIN_POSS,
@@ -76,6 +78,12 @@ OUT_OF_SCOPE_MSG = (
     "signature play type (a player's standout offensive category by percentile), "
     "stylistic comps (covariance-corrected Mahalanobis distance twins), "
     "and team roster gaps (capability profile rankings and transfer/draft targets)."
+)
+
+_NO_MATCH_MSG = (
+    "I couldn't match that to a stat I track. Try asking about a specific skill, "
+    "like \"best rim protector\", \"who gets the most deflections\", "
+    "\"best isolation scorer\", or \"what is Stephen Curry's signature play type\"."
 )
 
 _NEEDS_CLARIFICATION_MSG = (
@@ -736,6 +744,42 @@ Respond ONLY with a JSON object — no prose, no markdown, no explanation. Three
   {"out_of_scope": true}"""
 
 
+logger = logging.getLogger(__name__)
+
+# Signature play type: intent only. The player's name is found separately, by
+# checking the question against the roster (find_player_in_text).
+_SIGNATURE_PATTERN = re.compile(
+    r"signature (?:play|move|skill|shot)|go-?\s?to (?:play|move|shot)|"
+    r"standout play ?type|best play ?type|"
+    r"\b(?:does|do|is)\b.*\bbest\b.*\b(?:offensively|on offen[sc]e)",
+    re.IGNORECASE,
+)
+
+
+def _signature_route(question: str) -> Optional[dict]:
+    match = _SIGNATURE_PATTERN.search(question)
+    if not match:
+        return None
+    base = {"matched_text": match.group(0), "matched_pattern": _SIGNATURE_PATTERN.pattern}
+    try:
+        player = find_player_in_text(question)
+    except ValueError as e:
+        return {**base, "needs_clarification": True, "message": str(e)}
+    if player is None:
+        return None
+    return {**base, "function": "signature_play_type", "sort_col": player}
+
+
+def _no_llm_route(question: str) -> dict:
+    """Answer for a question no rule matched when the LLM can't be used."""
+    if _SIGNATURE_PATTERN.search(question):
+        return {"needs_clarification": True,
+                "message": "Which NBA player do you mean? Try their full name."}
+    if _YOY_IMPROVE_PATTERN.search(question) or _YOY_DECLINE_PATTERN.search(question):
+        return {"needs_clarification": True}
+    return {"out_of_scope": True, "message": _NO_MATCH_MSG}
+
+
 class MissingGroqKeyError(RuntimeError):
     """Raised when the LLM fallback is needed but GROQ_API_KEY isn't set."""
 
@@ -856,7 +900,7 @@ def _deterministic_route(question: str) -> Optional[dict]:
                 sort_col = name_match.group(0) if name_match else None
                 return {**base, "sort_col": sort_col}
             return {**base, "sort_col": hint}
-    return None
+    return _signature_route(question)
 
 
 def _format_deflections(row: pd.Series, season_label: str) -> str:
@@ -1029,19 +1073,18 @@ def route(
             routing = _llm_route(question)
             method = "llm_fallback"
         except Exception as e:
-            return {
-                "question": question,
-                "method": "error",
-                "function_matched": None,
-                "answer": f"Routing error: {e}",
-            }
+            # The LLM is optional: log the cause, never show it to the user.
+            if not isinstance(e, MissingGroqKeyError):
+                logger.warning("LLM fallback unavailable: %s", e)
+            routing = _no_llm_route(question)
+            method = "no_match"
 
     if routing.get("out_of_scope"):
         return {
             "question": question,
             "method": method,
             "function_matched": "out_of_scope",
-            "answer": OUT_OF_SCOPE_MSG,
+            "answer": routing.get("message", OUT_OF_SCOPE_MSG),
         }
 
     if routing.get("needs_clarification"):
@@ -1049,7 +1092,7 @@ def route(
             "question": question,
             "method": method,
             "function_matched": "needs_clarification",
-            "answer": _NEEDS_CLARIFICATION_MSG,
+            "answer": routing.get("message", _NEEDS_CLARIFICATION_MSG),
         }
 
     func_name = routing.get("function")
@@ -1149,11 +1192,9 @@ def route(
             }
 
         elif func_name == "signature_play_type":
-            # sort_col carries the player name, supplied by the LLM fallback
-            # (this function has no deterministic _RULES entry — extracting
-            # an arbitrary NBA player's name from free text isn't something
-            # the regex router can do; unlike college_player_lookup, there's
-            # no small, enumerable name list to build an alternation from).
+            # sort_col carries the player name, found in the question by
+            # _signature_route, or supplied by the LLM fallback for wordings
+            # the rules don't recognize.
             player_name = sort_col
             if not player_name:
                 return {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unicodedata
 
+import re
 import pandas as pd
 
 # ── play type CSV paths ───────────────────────────────────────────────────────
@@ -487,6 +488,53 @@ def resolve_player_name(name: str) -> str | None:
             f"ambiguous lookup, provide a more specific name."
         )
     return resolved[0]
+
+
+def find_player_in_text(text: str) -> str | None:
+    """Find which NBA player a free-text question is about, using only the
+    roster file. Accents and punctuation are ignored ("Nikola Jokic" finds
+    "Nikola Jokić").
+
+    Tries, in order: a full name; a shortened first name plus last name
+    ("Steph Curry"); a last name on its own. Returns the canonical name, or
+    None if no player is mentioned. Raises ValueError when more than one player
+    fits, same convention as resolve_player_name: ask, never guess.
+    """
+    def tokens(value: str) -> list[str]:
+        folded = _strip_accents(value.lower()).replace("\u2019", "'")
+        folded = re.sub(r"'s\b", "", folded)
+        return re.findall(r"[a-z0-9-]+", re.sub(r"['.]", "", folded))
+
+    suffixes = {"jr", "sr", "ii", "iii", "iv", "v"}
+    words = tokens(text)
+    padded = f" {' '.join(words)} "
+    pairs = set(zip(words, words[1:]))
+
+    full, short_first, last_only = [], [], []
+    for name in pd.read_csv(_ROSTER_CSV)["PLAYER_NAME"].unique():
+        parts = tokens(name)
+        core = [p for p in parts if p not in suffixes] or parts
+        if f" {' '.join(parts)} " in padded:
+            full.append((len(parts), name))
+        elif len(core) > 1 and f" {' '.join(core)} " in padded:
+            full.append((len(core), name))
+        elif len(core) > 1:
+            last = core[-1]
+            if any(b == last and len(a) >= 3 and core[0].startswith(a) for a, b in pairs):
+                short_first.append(name)
+            elif last in words:
+                last_only.append(name)
+
+    if full:
+        longest = max(n for n, _ in full)
+        found = [name for n, name in full if n == longest]
+    else:
+        found = short_first or last_only
+    if not found:
+        return None
+    if len(found) > 1:
+        raise ValueError(f"Which player did you mean: {', '.join(sorted(found))}?")
+    return found[0]
 
 
 def signature_play_type(player_name: str) -> dict:
