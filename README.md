@@ -24,7 +24,7 @@ Head-to-head comparison mode, reusing the same report-assembly logic — this ex
 
 The agent accepts free-text scouting questions and routes them to the right analytic function. Questions like "who contests the most shots at the rim?" or "which players have improved the most in deflections this year?" resolve directly to ranked player tables pulled from `nba_api` data. The interface is a single-page chat UI with suggestion chips, a stat card for the top result, and a ranked mini-list that's always visible.
 
-The routing architecture is deterministic-first: a regex rule set handles the majority of recognizable question patterns without touching a language model. The LLM (Groq / Llama-3.3-70b) is used only for structured classification decisions: routing ambiguous questions to the right function, or returning a `needs_clarification` response when a question is genuinely underspecified. The LLM never generates statistics, rankings, or player names. Every number in every answer comes directly from the underlying data.
+The routing architecture is deterministic-first: a regex rule set handles the majority of recognizable question patterns without touching a language model. The LLM (Groq / gpt-oss-20b) is optional and used only for structured classification decisions: routing ambiguous questions to the right function, or returning a `needs_clarification` response when a question is genuinely underspecified. The LLM never generates statistics, rankings, or player names. Every number in every answer comes directly from the underlying data.
 
 ---
 
@@ -81,7 +81,7 @@ Deterministic regex router (_RULES, ~20 rules)
 
 **Compute layer:** `compute_defense.py`, `compute_offense.py`, and `compute_college.py` contain pure functions that take DataFrames (or read their own CSVs, for the college layer) and return ranked DataFrames. No side effects, no network calls, no LLM involvement.
 
-**Router:** `query_router.py` handles routing, formatting, and answer construction across 14 statistical functions. The LLM is called only when the regex rules produce no match — this includes `signature_play_type` by design, since it needs an arbitrary NBA player's name extracted from free text, and no deterministic name list exists for that the way the fixed 60-player college draft class does.
+**Router:** `query_router.py` handles routing, formatting, and answer construction across 14 statistical functions. The LLM is called only when the rules produce no match. If it isn't available, the tool asks the user to rephrase or to name a player instead of showing an error.
 
 **Frontend:** Single-file vanilla JS chat UI (`chat/index.html`). No framework, no build step. Suggestion chips, a stat card with mini top-5 always visible for ranked answers, a distinct player-detail card for single-player breakdowns (signature play type, college lookup), follow-up chips, full-table toggle, skeleton loading state, and a refined empty state.
 
@@ -125,7 +125,7 @@ The router disambiguates offense/defense on overlapping phrasing: "pick-and-roll
 
 `Cut` is excluded from signature detection, consistent with `playtype_offense`'s own established reasoning that PPP/percentile isn't a meaningful efficiency signal for that category (see the offensive play-type section above).
 
-Unlike every other function in this tool, `signature_play_type` has **no deterministic `_RULES` entry** — it's LLM-fallback only. Extracting an arbitrary NBA player's name from free text isn't something the regex router can do; the college-lookup functions below only manage deterministic name matching because the 2026 draft class is a small, fixed, enumerable list of 60 names, and no equivalent full-league name list exists to build the same kind of pattern for active NBA players.
+`signature_play_type` is routed in two steps: a pattern spots the question type, then `find_player_in_text` checks the question against the roster file to find the player. It handles accents ("Jokic") and short first names ("Steph Curry"), and asks which player you mean when a last name fits more than one. Unusual wordings still go to the LLM if a key is set.
 
 Wired into `/report` and `/compare` as a "Signature Play Type" section, following the same qualified/unqualified pattern as every other section.
 
@@ -232,7 +232,7 @@ GROQ_API_KEY=your_key uvicorn api:app --port 8000
 open http://localhost:8000
 ```
 
-`GROQ_API_KEY` is only needed for the LLM-fallback routing path (ambiguous questions the deterministic regex rules don't match). The deterministic path — the majority of recognizable question patterns — works without it.
+`GROQ_API_KEY` is only needed for the LLM-fallback routing path (ambiguous questions the deterministic regex rules don't match). The deterministic path — the majority of recognizable question patterns — works without it. With no key, or a rejected one, unmatched questions get a plain "try rephrasing" message. `python test_no_llm.py` checks this.
 
 ### Refreshing data
 
@@ -288,4 +288,4 @@ Second Spectrum and Synergy track NBA games comprehensively. College tracking is
 
 Public data sources for this layer would include Sports Reference (international stats) and the NBA draft combine measurements via `nba_api`. The block% + steal% combination from college remains one of the most predictive signals of NBA defensive impact from publicly available data, a finding that holds up across multiple published analyses; the college layer already built here has the raw box-score fields to compute it, but the derived metric itself isn't built yet.
 
-The same routing architecture applies: deterministic rules for well-defined questions, LLM classification for ambiguous ones (as `signature_play_type` already demonstrates for the free-text-name case), explicit scope limits for questions that require data this tool doesn't have. The honesty about scope is a feature, not a limitation, it's what makes the tool usable for decisions that actually matter.
+The same routing architecture applies: deterministic rules for well-defined questions, LLM classification for ambiguous ones (as the router already does for unusual wordings), explicit scope limits for questions that require data this tool doesn't have. The honesty about scope is a feature, not a limitation, it's what makes the tool usable for decisions that actually matter.

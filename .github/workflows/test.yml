@@ -41,6 +41,10 @@ jobs:
         # regress.
         run: python test_compute.py
 
+      - name: Run no-LLM tests
+        # The tool must work with no GROQ_API_KEY, or with a rejected one.
+        run: python test_no_llm.py
+
       - name: Smoke test the FastAPI app
         # Confirms api.py actually starts (real lifespan startup, not just
         # a bare import) -- catches import-time breakage AND a missing/
